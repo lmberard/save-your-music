@@ -9,6 +9,7 @@ Usage:
   spotify_mp3.py <spotify_link> [output_dir]          # one track
   spotify_mp3.py --list <spotify_link>                # list the tracks of an album/playlist
   spotify_mp3.py --all <spotify_link> [output_dir]    # download a whole album/playlist
+  spotify_mp3.py --json <spotify_link>                # print the tracks as JSON (used by the page)
 """
 import json
 import os
@@ -48,18 +49,46 @@ def entity(kind, sid):
     m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.S)
     if not m:
         sys.exit("Spotify changed its page format; could not read the track data.")
-    return json.loads(m.group(1))["props"]["pageProps"]["state"]["data"]["entity"]
+    try:
+        return json.loads(m.group(1))["props"]["pageProps"]["state"]["data"]["entity"]
+    except (KeyError, TypeError, ValueError):
+        sys.exit("Could not read this Spotify link: it may be private or no longer exist.")
+
+
+def track_list(kind, sid):
+    """Name of the track/album/playlist and its tracks, each a dict with
+    url, artist, title and duration (seconds)."""
+    e = entity(kind, sid)
+    if kind == "track":
+        artist = ", ".join(a["name"] for a in e.get("artists", []))
+        return e.get("name", sid), [{"url": f"https://open.spotify.com/track/{sid}", "artist": artist,
+                                     "title": e["name"], "duration": e["duration"] / 1000}]
+    out = []
+    for t in e.get("trackList", []):
+        if t.get("entityType", "track") != "track":
+            continue
+        tid = t.get("uri", "").rsplit(":", 1)[-1]
+        out.append({"url": f"https://open.spotify.com/track/{tid}",
+                    "artist": t.get("subtitle", "").replace("\u00a0", " "),
+                    "title": t["title"], "duration": t["duration"] / 1000})
+    return e.get("name", sid), out
 
 
 def tracks(kind, sid):
     """List of (artist, title, duration_in_seconds)."""
-    e = entity(kind, sid)
-    if kind == "track":
-        artist = ", ".join(a["name"] for a in e.get("artists", []))
-        return e.get("name", sid), [(artist, e["name"], e["duration"] / 1000)]
-    out = [(t.get("subtitle", ""), t["title"], t["duration"] / 1000)
-           for t in e.get("trackList", []) if t.get("entityType", "track") == "track"]
-    return e.get("name", sid), out
+    name, items = track_list(kind, sid)
+    return name, [(t["artist"], t["title"], t["duration"]) for t in items]
+
+
+def total_tracks(kind, sid):
+    """Real number of tracks of a playlist or album, read from its public page.
+    The embed page used above lists at most 100. None if it can't be read."""
+    try:
+        _, html = fetch(f"https://open.spotify.com/{kind}/{sid}")
+    except OSError:
+        return None
+    m = re.search(r'music:song_count" content="(\d+)', html)
+    return int(m.group(1)) if m else None
 
 
 def find_on_youtube(artist, title, duration):
@@ -126,12 +155,19 @@ def download(artist, title, duration, out_dir):
 def main():
     args = sys.argv[1:]
     mode = "one"
-    if args and args[0] in ("--list", "--all"):
+    if args and args[0] in ("--list", "--all", "--json"):
         mode = args.pop(0)[2:]
     if not args:
         sys.exit(__doc__)
     out_dir = args[1] if len(args) > 1 else DEFAULT_OUT
     kind, sid = parse_link(args[0])
+    if mode == "json":
+        name, items = track_list(kind, sid)
+        total = len(items)
+        if kind != "track" and len(items) >= 100:
+            total = max(total, total_tracks(kind, sid) or 0)
+        print(json.dumps({"kind": kind, "name": name, "total": total, "tracks": items}))
+        return
     name, items = tracks(kind, sid)
 
     if mode == "list":

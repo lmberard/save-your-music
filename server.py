@@ -7,30 +7,38 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(ROOT, "scripts", "yt_mp3.sh")
+SPOTIFY_SCRIPT = os.path.join(ROOT, "scripts", "spotify_mp3.py")
 INDEX = os.path.join(ROOT, "static", "index.html")
 PORT = int(os.environ.get("PORT", "8765"))
+SPOTIFY_HOSTS = {"open.spotify.com", "spotify.link"}
 ALLOWED_HOSTS = {
     "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be",
-    "open.spotify.com", "spotify.link",
-}
+} | SPOTIFY_HOSTS
 TIMEOUT = 30 * 60  # long mixes take several minutes to convert
 
 # The server may start without the terminal's PATH; yt-dlp and ffmpeg live in Homebrew.
 ENV = dict(os.environ, PATH="/opt/homebrew/bin:/usr/local/bin:" + os.environ.get("PATH", ""))
 
 
-def valid_link(url):
+def valid_link(url, hosts=ALLOWED_HOSTS):
     try:
         parsed = urlparse(url)
     except ValueError:
         return False
-    return parsed.scheme in ("http", "https") and (parsed.hostname or "").lower() in ALLOWED_HOSTS
+    return parsed.scheme in ("http", "https") and (parsed.hostname or "").lower() in hosts
+
+
+def last_error(result, fallback):
+    lines = [l for l in (result.stderr + result.stdout).replace("\r", "\n").splitlines()
+             if l.strip() and not l.startswith("[download]")]
+    return lines[-1] if lines else fallback
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -59,19 +67,53 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def do_POST(self):
-        if not self.local_request() or self.path != "/api/download":
-            self.send_error(404)
-            return
+    def read_url(self):
+        """The "url" field of the JSON body, or None after answering with an error."""
         if "application/json" not in (self.headers.get("Content-Type") or ""):
             self.send_json(415, {"error": "Expected JSON."})
-            return
+            return None
         try:
             length = int(self.headers.get("Content-Length") or 0)
-            url = str(json.loads(self.rfile.read(length)).get("url", "")).strip()
+            return str(json.loads(self.rfile.read(length)).get("url", "")).strip()
         except (ValueError, AttributeError):
             self.send_json(400, {"error": "Invalid request."})
+            return None
+
+    def do_POST(self):
+        if not self.local_request() or self.path not in ("/api/download", "/api/spotify-tracks"):
+            self.send_error(404)
             return
+        url = self.read_url()
+        if url is None:
+            return
+        if self.path == "/api/spotify-tracks":
+            self.spotify_tracks(url)
+        else:
+            self.download(url)
+
+    def spotify_tracks(self, url):
+        """Lists the tracks of a Spotify track, album or playlist link; the page
+        then downloads them one by one through /api/download."""
+        if not valid_link(url, SPOTIFY_HOSTS):
+            self.send_json(400, {"error": "Not a Spotify link."})
+            return
+        try:
+            result = subprocess.run([sys.executable, SPOTIFY_SCRIPT, "--json", url], capture_output=True,
+                                    text=True, env=ENV, timeout=120)
+        except subprocess.TimeoutExpired:
+            self.send_json(504, {"error": "Spotify took too long to answer."})
+            return
+        try:
+            data = json.loads(result.stdout) if result.returncode == 0 else None
+        except ValueError:
+            data = None
+        if not data or not data.get("tracks"):
+            self.send_json(502, {"error": last_error(result, "Could not read the Spotify link.")
+                                 if result.returncode != 0 else "The Spotify link has no tracks."})
+            return
+        self.send_json(200, data)
+
+    def download(self, url):
         if not valid_link(url):
             self.send_json(400, {"error": "Not a YouTube or Spotify link."})
             return
@@ -86,9 +128,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             files = [f for f in os.listdir(tmp) if f.endswith(".mp3")]
             if result.returncode != 0 or not files:
-                lines = [l for l in (result.stderr + result.stdout).replace("\r", "\n").splitlines()
-                         if l.strip() and not l.startswith("[download]")]
-                message = lines[-1] if lines else "Could not download."
+                message = last_error(result, "Could not download.")
                 # The script suggests command-line options that don't exist on the page.
                 if " Use --list" in message:
                     message = message.split(" Use --list")[0] + " Only single tracks can be downloaded here."

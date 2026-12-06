@@ -27,10 +27,12 @@ to your browser's Downloads folder.
 
 - YouTube links (`youtube.com`, `youtu.be`, `music.youtube.com`). Only that
   video is downloaded, never the whole playlist.
-- Spotify track links. Spotify audio cannot be downloaded: the title, artist and
-  duration are read from the link, the track is looked up on YouTube and
-  downloaded from there.
-- Spotify albums and playlists are not supported from the page.
+- Spotify track, album and playlist links. Spotify audio cannot be downloaded:
+  the title, artist and duration are read from the link, each track is looked up
+  on YouTube and downloaded from there. Albums and playlists download one song
+  at a time; Spotify only shares the first 100 songs of a playlist, and the page
+  says so when there are more. The first time, the browser may ask you to allow
+  several downloads from the page.
 
 ## Requirements
 

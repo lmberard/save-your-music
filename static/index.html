@@ -51,6 +51,8 @@
   .name { font-weight: 600; overflow-wrap: anywhere; }
   .status { color: var(--muted); font-size: 14px; overflow-wrap: anywhere; }
   .failed .status { color: var(--err); }
+  .track { margin-left: 22px; padding: 8px 14px; }
+  .track .name { font-weight: 500; }
   .note { color: var(--muted); font-size: 14px; margin-top: 32px; }
 </style>
 </head>
@@ -60,13 +62,13 @@
   <p class="lead">Paste YouTube or Spotify links, one per line, and they download as MP3.</p>
 
   <form id="form">
-    <textarea id="links" placeholder="https://youtu.be/...&#10;https://open.spotify.com/track/..." autofocus></textarea>
+    <textarea id="links" placeholder="https://youtu.be/...&#10;https://open.spotify.com/track/...&#10;https://open.spotify.com/playlist/..." autofocus></textarea>
     <button id="go" type="submit">Download MP3</button>
   </form>
 
   <ul id="list"></ul>
 
-  <p class="note">MP3 at 192 kbps, ready for the player. Single tracks take a few seconds; long mixes, several minutes. Spotify links are looked up on YouTube; Spotify albums and playlists cannot be downloaded from here.</p>
+  <p class="note">MP3 at 192 kbps, ready for the player. Single tracks take a few seconds; long mixes, several minutes. Spotify links (tracks, albums and playlists) are looked up on YouTube, one song at a time; for playlists Spotify shares at most the first 100 songs. The first time several files download, the browser may ask you to allow multiple downloads.</p>
 </main>
 
 <script>
@@ -75,38 +77,51 @@ const links = document.getElementById("links");
 const go = document.getElementById("go");
 const list = document.getElementById("list");
 
-function addItem(url) {
+function makeItem(name, kind) {
   const li = document.createElement("li");
   li.innerHTML = '<span class="dot"></span><div class="info"><div class="name"></div><div class="status"></div></div>';
-  li.querySelector(".name").textContent = url;
+  li.querySelector(".name").textContent = name;
+  if (kind) li.dataset.kind = kind;
+  return li;
+}
+
+function addItem(url) {
+  const li = makeItem(url);
   list.prepend(li);
   return li;
 }
 
 function setState(li, state, status, name) {
-  li.className = state;
+  li.className = [li.dataset.kind, state].filter(Boolean).join(" ");
   li.querySelector(".status").textContent = status;
   if (name) li.querySelector(".name").textContent = name;
 }
 
+function post(path, url) {
+  return fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ url }),
+  });
+}
+
+const isSpotify = (url) => /^https?:\/\/(open\.spotify\.com|spotify\.link)\//i.test(url);
+
+// Downloads one link into one list item. Returns true if the MP3 was saved.
 async function download(url, li) {
   setState(li, "working", "Downloading and converting…");
   let response;
   try {
-    response = await fetch("/api/download", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url }),
-    });
+    response = await post("/api/download", url);
   } catch (e) {
     setState(li, "failed", "Could not reach the server. Is it still running?");
-    return;
+    return false;
   }
   if (!response.ok) {
     let message = "Could not download.";
     try { message = (await response.json()).error || message; } catch (e) {}
     setState(li, "failed", message);
-    return;
+    return false;
   }
   const match = /filename="([^"]+)"/.exec(response.headers.get("Content-Disposition") || "");
   const name = match ? match[1] : "song.mp3";
@@ -119,6 +134,58 @@ async function download(url, li) {
   a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 60000);
   setState(li, "done", "Done · " + (blob.size / 1048576).toFixed(1) + " MB · in your Downloads folder", name);
+  return true;
+}
+
+// Spotify link: reads its tracks first. A single track downloads into the same item;
+// an album or playlist gets one item per song, downloaded one after another.
+async function downloadSpotify(url, li) {
+  setState(li, "working", "Reading the Spotify link…");
+  let data = null;
+  let response;
+  try {
+    response = await post("/api/spotify-tracks", url);
+    data = await response.json();
+  } catch (e) {
+    if (!response) {
+      setState(li, "failed", "Could not reach the server. Is it still running?");
+      return;
+    }
+  }
+  if (!response.ok || !data || !data.tracks) {
+    setState(li, "failed", (data && data.error) || "Could not read the Spotify link.");
+    return;
+  }
+  if (data.kind === "track") {
+    const t = data.tracks[0];
+    li.querySelector(".name").textContent = t.artist + " - " + t.title;
+    await download(t.url, li);
+    return;
+  }
+
+  const title = (data.kind === "album" ? "Album: " : "Playlist: ") + data.name;
+  const count = data.tracks.length;
+  const partial = data.total > count
+    ? " · Spotify only shares the first " + count + " of its " + data.total + " songs" : "";
+  let previous = li;
+  const items = data.tracks.map((t) => {
+    const item = makeItem(t.artist + " - " + t.title, "track");
+    previous.after(item);
+    previous = item;
+    setState(item, "", "Queued");
+    return [t.url, item];
+  });
+  let ok = 0, failed = 0;
+  const progress = (state) => {
+    const failures = failed ? " · " + failed + " failed" : "";
+    setState(li, state, ok + " of " + count + " downloaded" + failures + partial, title);
+  };
+  progress("working");
+  for (const [trackUrl, item] of items) {
+    if (await download(trackUrl, item)) ok++; else failed++;
+    progress("working");
+  }
+  progress(ok ? "done" : "failed");
 }
 
 form.addEventListener("submit", async (event) => {
@@ -129,7 +196,10 @@ form.addEventListener("submit", async (event) => {
   go.disabled = true;
   const items = urls.map((url) => [url, addItem(url)]);
   items.forEach(([, li]) => setState(li, "", "Queued"));
-  for (const [url, li] of items) await download(url, li);
+  for (const [url, li] of items) {
+    if (isSpotify(url)) await downloadSpotify(url, li);
+    else await download(url, li);
+  }
   go.disabled = false;
   links.focus();
 });
